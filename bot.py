@@ -109,6 +109,10 @@ async def cmd_token(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(f"❌ Couldn't get a token: {type(e).__name__}{detail}"[:1000])
         if isinstance(e, polimi_login.LoginError):
             await report_login_failure(ctx.application, e)
+        shot = getattr(e, "screenshot", None)
+        if isinstance(e, TokenError) and shot and Path(shot).exists():
+            with open(shot, "rb") as f:
+                await ctx.bot.send_photo(OWNER_ID, f, caption="Dashboard when the token failed")
         return
 
     png = tok.png

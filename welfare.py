@@ -32,6 +32,7 @@ class SessionExpired(Exception):
 
 class TokenError(Exception):
     """Logged in, but the token call returned something unexpected."""
+    screenshot: Path | None = None
 
 
 @dataclass
@@ -81,9 +82,33 @@ class WelfareClient:
                         return r.status + ' ' + await r.text();
                     }""")
                     m = TOKEN_RE.search(reply)
-                    if not m:
-                        raise TokenError(f"unexpected reply: {reply[:200]!r}")
-                    tok = Token(code=m["code"], image_url=m["img"])
+                    if m:
+                        tok = Token(code=m["code"], image_url=m["img"])
+                    else:
+                        # Fallback: press the real button and read the popup.
+                        await page.locator("#generaToken").click()
+                        try:
+                            await page.locator("#numToken").filter(
+                                has_text=re.compile(r"\d{4,}")).wait_for(timeout=8_000)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        code = (await page.locator("#numToken").inner_text()
+                                if await page.locator("#numToken").count() else "").strip()
+                        img = (await page.locator("#imgToken").get_attribute("src")
+                               if await page.locator("#imgToken").count() else "") or ""
+                        if not re.fullmatch(r"\d{4,12}", code):
+                            shot = self.state_dir / "token_fail.png"
+                            await page.screenshot(path=str(shot), full_page=True)
+                            card = await page.evaluate("""() => {
+                                const t = document.body.innerText;
+                                const i = t.indexOf('Disponibilit');
+                                return t.slice(Math.max(0, i), i + 300).replace(/\\s+/g, ' ');
+                            }""")
+                            err = TokenError(f"site replied {reply[:80]!r}; button popup "
+                                             f"showed {code!r}. Dashboard says: {card}")
+                            err.screenshot = shot
+                            raise err
+                        tok = Token(code=code, image_url=img)
                     try:
                         r = await ctx.request.get(tok.image_url)
                         if r.ok and r.headers.get("content-type", "").startswith("image"):
