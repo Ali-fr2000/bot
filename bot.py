@@ -76,6 +76,19 @@ async def relogin(app: Application) -> None:
             raise RuntimeError("login finished but the dashboard is still not reachable")
 
 
+async def report_login_failure(app: Application, e: Exception) -> None:
+    """DM the owner what went wrong, with the screenshot and the page's visible fields."""
+    text = f"❌ Login failed: {e}"
+    if isinstance(e, polimi_login.LoginError):
+        # strip query strings: they can carry session ids
+        text += f"\n\nPage: {e.url.split('?')[0]}\n\nVisible fields:\n{e.fields}"
+    await app.bot.send_message(OWNER_ID, text[:4000])
+    shot = getattr(e, "screenshot", None)
+    if shot and Path(shot).exists():
+        with open(shot, "rb") as f:
+            await app.bot.send_photo(OWNER_ID, f, caption="Screen at the moment it failed")
+
+
 # ------------------------------------------------------------- handlers ----
 async def cmd_token(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
@@ -91,6 +104,8 @@ async def cmd_token(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:  # noqa: BLE001
         log.exception("token failed")
         await msg.reply_text(f"❌ Couldn't get a token: {type(e).__name__}")
+        if isinstance(e, polimi_login.LoginError):
+            await report_login_failure(ctx.application, e)
         return
 
     png = await asyncio.to_thread(client.barcode_png, tok)
@@ -125,7 +140,7 @@ async def cmd_login(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("✅ Logged in.")
     except Exception as e:  # noqa: BLE001
         log.exception("login failed")
-        await update.message.reply_text(f"❌ Login failed: {e}. Screenshot in state/login_fail.png")
+        await report_login_failure(ctx.application, e)
 
 
 async def cmd_chatid(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:

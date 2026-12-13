@@ -2,31 +2,60 @@
 
 Only needed when the 360welfare session cookie has expired.
 
-VERIFIED: the entry point is https://login.360welfare.it/politecnico_auth.php and
-it lands on /titolare3/index.php once logged in.
-GUESSED (could not see the Polimi page while you were already logged in):
-the field selectors on the Polimi login and OTP pages. They are written to be
-forgiving, and a screenshot is saved to STATE_DIR/login_fail.png if a step fails,
-so we can fix the selectors on the first real run.
+VERIFIED (2026-12-13, Polimi login page aunicalogin v32):
+  * username  = input#login, password = input#password
+  * the real button is the visible "Accedi" (button.btn-primary[name=evn_conferma]);
+    the form also has a HIDDEN submit with the same name, plus SPID/CIE buttons,
+    which is what broke the first version.
+  * "Resta connesso" checkbox = input#RESTA_CONNESSO (we tick it).
+NOT YET SEEN: the OTP page. The code looks for a visible input that is not the
+login/password box, and on failure it reports the page's visible fields so we
+can pin it down.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from playwright.async_api import async_playwright, TimeoutError as PWTimeout
+from playwright.async_api import Page, TimeoutError as PWTimeout, async_playwright
 
 ENTRY = "https://login.360welfare.it/politecnico_auth.php"
-DONE_GLOB = "**/titolare3/**"
+DONE_RE = re.compile(r"login\.360welfare\.it/titolare3/")
 
-USER_SEL = ("input[name='login'], input[name='username'], input#login, "
-            "input[name='j_username'], input[type='text']:visible")
-PASS_SEL = "input[type='password']"
-OTP_SEL = ("input[name*='otp' i], input[id*='otp' i], input[autocomplete='one-time-code'], "
-           "input[inputmode='numeric'], input[name*='code' i], input[type='text']:visible")
-SUBMIT_SEL = ("button[type='submit'], input[type='submit'], "
-              "button:has-text('Accedi'), button:has-text('Login'), button:has-text('Conferma'), "
-              "button:has-text('Verifica'), button:has-text('Continua')")
+USER = "input#login"
+PASS = "input#password"
+STAY = "input#RESTA_CONNESSO"
+ACCEDI = "button.btn-primary[name='evn_conferma']:visible"
+OTP_INPUT = ("input:visible:not([type=hidden]):not([type=checkbox]):not([type=radio])"
+             ":not([type=submit]):not([type=button]):not(#login):not([type=password])")
+PRIMARY_BTN = ("button.btn-primary:visible, input[type=submit].btn-primary:visible, "
+               "button:visible:has-text('Conferma'), button:visible:has-text('Verifica'), "
+               "button:visible:has-text('Continua'), button:visible:has-text('Accedi'), "
+               "a.btn-primary:visible")
+
+
+class LoginError(Exception):
+    def __init__(self, msg: str, url: str = "", screenshot: Path | None = None,
+                 fields: str = ""):
+        super().__init__(msg)
+        self.url, self.screenshot, self.fields = url, screenshot, fields
+
+
+async def _describe(page: Page) -> str:
+    """Visible form fields and buttons (names/ids/labels only, never values)."""
+    try:
+        return await page.evaluate("""() => {
+          const vis = e => { const r = e.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+          return [...document.querySelectorAll('input,button,a.btn,select')].filter(vis)
+            .map(e => `${e.tagName.toLowerCase()} type=${e.type||''} name=${e.name||''} `
+                    + `id=${e.id||''} class=${(e.className||'').toString().slice(0,40)} `
+                    + `text=${(e.innerText||e.placeholder||'').trim().slice(0,30)}`)
+            .slice(0, 25).join('\\n');
+        }""")
+    except Exception:  # noqa: BLE001
+        return "(could not read fields)"
 
 
 async def login(username: str, password: str,
@@ -37,29 +66,56 @@ async def login(username: str, password: str,
         browser = await p.chromium.launch(headless=headless)
         ctx = await browser.new_context(locale="it-IT")
         page = await ctx.new_page()
+        step = "opening 360welfare"
         try:
             await page.goto(ENTRY, wait_until="domcontentloaded")
-            if "/titolare3/" not in page.url:
-                # 1) Polimi username + password
-                await page.locator(USER_SEL).first.fill(username, timeout=20_000)
-                await page.locator(PASS_SEL).first.fill(password)
-                await page.locator(SUBMIT_SEL).first.click()
+
+            if not DONE_RE.search(page.url):
+                # 1) Polimi credentials
+                step = "Polimi username/password page"
+                await page.locator(USER).fill(username, timeout=30_000)
+                await page.locator(PASS).fill(password)
+                if await page.locator(STAY).count():
+                    await page.locator(STAY).check()
+                await page.locator(ACCEDI).first.click()
                 await page.wait_for_load_state("domcontentloaded")
 
-                # 2) OTP page (skipped if Polimi did not ask for one)
-                try:
-                    await page.wait_for_url(DONE_GLOB, timeout=5_000)
-                except PWTimeout:
-                    otp_box = page.locator(OTP_SEL).first
-                    await otp_box.wait_for(timeout=20_000)
-                    await otp_box.fill(await get_otp())
-                    await page.locator(SUBMIT_SEL).first.click()
+                # 2) OTP and any "Continua"/consent pages, until we land on 360welfare
+                otp_done = False
+                for _ in range(6):
+                    try:
+                        await page.wait_for_url(DONE_RE, timeout=4_000)
+                        break
+                    except PWTimeout:
+                        pass
+                    if await page.locator(PASS).count() and \
+                            await page.locator(PASS).first.is_visible():
+                        step = "Polimi login (still on the password page: wrong credentials?)"
+                        raise LoginError("still on the password page")
+                    otp_box = page.locator(OTP_INPUT)
+                    if not otp_done and await otp_box.count():
+                        step = "OTP page"
+                        await otp_box.first.fill(await get_otp())
+                        otp_done = True
+                    btn = page.locator(PRIMARY_BTN)
+                    step = "after OTP" if otp_done else "page after password"
+                    if await btn.count():
+                        await btn.first.click()
+                    else:
+                        await page.keyboard.press("Enter")
+                    await page.wait_for_load_state("domcontentloaded")
 
-                # 3) SAML hops back to 360welfare (may include a consent page; GUESS)
-                await page.wait_for_url(DONE_GLOB, timeout=60_000)
+                step = "returning to 360welfare"
+                await page.wait_for_url(DONE_RE, timeout=30_000)
             return await ctx.cookies()
-        except Exception:
-            await page.screenshot(path=str(state_dir / "login_fail.png"), full_page=True)
-            raise
+        except Exception as e:  # noqa: BLE001
+            shot = state_dir / "login_fail.png"
+            try:
+                await page.screenshot(path=str(shot), full_page=True)
+            except Exception:  # noqa: BLE001
+                shot = None
+            raise LoginError(f"failed at: {step} ({type(e).__name__}: {str(e)[:200]})",
+                             url=page.url, screenshot=shot,
+                             fields=await _describe(page)) from e
         finally:
             await browser.close()
