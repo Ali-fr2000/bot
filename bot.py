@@ -105,6 +105,11 @@ async def cmd_token(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             tok = await client.generate_token()
     except Exception as e:  # noqa: BLE001
         log.exception("token failed")
+        if isinstance(e, TokenError) and "showed ''" in str(e):
+            # Known 360welfare hiccup: the site itself hands out an empty token.
+            await msg.reply_text("⚠️ 360welfare isn't giving out tokens right now "
+                                 "(the site returns an empty one). Try again in a few minutes.")
+            return
         detail = f": {e}" if isinstance(e, TokenError) else ""
         await msg.reply_text(f"❌ Couldn't get a token: {type(e).__name__}{detail}"[:1000])
         if isinstance(e, polimi_login.LoginError):
