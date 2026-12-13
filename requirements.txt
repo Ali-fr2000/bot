@@ -1,0 +1,4 @@
+python-telegram-bot[job-queue]==22.8
+requests==2.34.2
+pyotp==2.12.5
+playwright==1.66.0
