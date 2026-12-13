@@ -8,9 +8,10 @@ VERIFIED (2026-12-13, Polimi login page aunicalogin v32):
     the form also has a HIDDEN submit with the same name, plus SPID/CIE buttons,
     which is what broke the first version.
   * "Resta connesso" checkbox = input#RESTA_CONNESSO (we tick it).
-NOT YET SEEN: the OTP page. The code looks for a visible input that is not the
-login/password box, and on failure it reports the page's visible fields so we
-can pin it down.
+  * OTP page ("Autenticazione a due fattori"): input#otp, visible button
+    #submit-dissms "Continua" (again with a hidden twin named evn_continua).
+NOT YET SEEN: anything between the OTP page and 360welfare; on failure the bot
+reports the page's visible fields.
 """
 from __future__ import annotations
 
@@ -27,9 +28,9 @@ USER = "input#login"
 PASS = "input#password"
 STAY = "input#RESTA_CONNESSO"
 ACCEDI = "button.btn-primary[name='evn_conferma']:visible"
-OTP_INPUT = ("input:visible:not([type=hidden]):not([type=checkbox]):not([type=radio])"
+OTP_INPUT = ("input#otp:visible, input:visible:not([type=hidden]):not([type=checkbox]):not([type=radio])"
              ":not([type=submit]):not([type=button]):not(#login):not([type=password])")
-PRIMARY_BTN = ("button.btn-primary:visible, input[type=submit].btn-primary:visible, "
+PRIMARY_BTN = ("button#submit-dissms:visible, button.btn-primary:visible, input[type=submit].btn-primary:visible, "
                "button:visible:has-text('Conferma'), button:visible:has-text('Verifica'), "
                "button:visible:has-text('Continua'), button:visible:has-text('Accedi'), "
                "a.btn-primary:visible")

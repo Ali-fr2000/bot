@@ -60,6 +60,8 @@ async def ask_owner_for_otp(app: Application) -> str:
                   f"from your Polimi authenticator (within {OTP_TIMEOUT_S // 60} min).")
     try:
         return await asyncio.wait_for(pending_otp, OTP_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"no /otp received within {OTP_TIMEOUT_S // 60} minutes") from None
     finally:
         pending_otp = None
 
@@ -159,7 +161,9 @@ async def keepalive(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).build()
+    # concurrent_updates: /otp must be handled while /login (or a token request)
+    # is still waiting for it; with sequential updates they deadlock.
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler(["buono", "token", "voucher"], cmd_token))
     app.add_handler(MessageHandler(
         filters.TEXT & filters.Regex(re.compile(r"\b(buono|voucher|token)\b\s*\?", re.I)), cmd_token))
