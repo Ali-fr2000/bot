@@ -14,7 +14,7 @@ from telegram.ext import (Application, CommandHandler, ContextTypes, MessageHand
                           filters)
 
 import polimi_login
-from welfare import SessionExpired, WelfareClient
+from welfare import SessionExpired, TokenError, WelfareClient
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("voucher-bot")
@@ -38,7 +38,7 @@ KEEPALIVE_MIN = int(env("KEEPALIVE_MINUTES", "10"))
 HEADLESS = env("HEADLESS", "1") != "0"
 OTP_TIMEOUT_S = 180
 
-client = WelfareClient(STATE_DIR)
+client = WelfareClient(STATE_DIR, HEADLESS)
 login_lock = asyncio.Lock()
 pending_otp: asyncio.Future[str] | None = None
 
@@ -68,13 +68,13 @@ async def ask_owner_for_otp(app: Application) -> str:
 
 async def relogin(app: Application) -> None:
     async with login_lock:
-        if await asyncio.to_thread(client.is_logged_in):
+        if await client.is_logged_in():
             return  # someone else already logged in while we waited for the lock
         log.info("logging in via Polimi SSO")
-        cookies = await polimi_login.login(
+        state = await polimi_login.login(
             POLIMI_USER, POLIMI_PASS, lambda: ask_owner_for_otp(app), STATE_DIR, HEADLESS)
-        client.set_cookies(cookies)
-        if not await asyncio.to_thread(client.is_logged_in):
+        client.save_state(state)
+        if not await client.is_logged_in():
             raise RuntimeError("login finished but the dashboard is still not reachable")
 
 
@@ -98,19 +98,20 @@ async def cmd_token(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     try:
         try:
-            tok = await asyncio.to_thread(client.generate_token)
+            tok = await client.generate_token()
         except SessionExpired:
             await msg.reply_text("Session expired, logging in again… (may need an OTP)")
             await relogin(ctx.application)
-            tok = await asyncio.to_thread(client.generate_token)
+            tok = await client.generate_token()
     except Exception as e:  # noqa: BLE001
         log.exception("token failed")
-        await msg.reply_text(f"❌ Couldn't get a token: {type(e).__name__}")
+        detail = f": {e}" if isinstance(e, TokenError) else ""
+        await msg.reply_text(f"❌ Couldn't get a token: {type(e).__name__}{detail}"[:1000])
         if isinstance(e, polimi_login.LoginError):
             await report_login_failure(ctx.application, e)
         return
 
-    png = await asyncio.to_thread(client.barcode_png, tok)
+    png = tok.png
     caption = f"🍽 Meal voucher token: <code>{tok.code}</code>"
     if png:
         await msg.reply_photo(io.BytesIO(png), caption=caption, parse_mode="HTML")
@@ -137,7 +138,7 @@ async def cmd_login(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text("Logging in…")
     try:
-        client.s.cookies.clear()
+        client.clear()
         await relogin(ctx.application)
         await update.message.reply_text("✅ Logged in.")
     except Exception as e:  # noqa: BLE001
@@ -151,7 +152,7 @@ async def cmd_chatid(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def keepalive(ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    ok = await asyncio.to_thread(client.is_logged_in)
+    ok = await client.is_logged_in()
     log.info("keepalive: %s", "session alive" if ok else "session EXPIRED")
     if not ok and TOTP_SECRET:
         try:

@@ -1,97 +1,107 @@
-"""360welfare client: holds the session cookie and generates tokens.
+"""360welfare client: generates tokens inside a real (headless) browser.
 
-Verified on 2026-12-12 against the live site:
-  * The dashboard is https://login.360welfare.it/titolare3/index.php
-  * "Genera token" does GET titolare3/titolare_exe.php?azione=GENERA_TOKEN
-    and the reply is plain text "<barcode image url>|<numeric token>",
-    e.g. "https://login.360welfare.it/utils/generaImgCodiceBarre.php?c=794205|794205"
-  * Only the site's cookies (PHPSESSID, 360_deviceid) are needed for that call.
+v1 replayed the session cookie with `requests`; the dashboard accepted it but the
+token call did not. So now every call runs in Chromium with the exact browser
+state (cookies + localStorage) saved by the Polimi login, and the token is
+fetched the same way the site's own "Genera token" button does it.
+
+Verified on the live site (2026-12-12):
+  * dashboard: https://login.360welfare.it/titolare3/index.php
+    (when logged out it redirects to /index.php?E=1)
+  * "Genera token" = GET titolare3/titolare_exe.php?azione=GENERA_TOKEN,
+    reply "<barcode image url>|<numeric token>"
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import requests
+from playwright.async_api import async_playwright
 
-BASE = "https://login.360welfare.it"
-DASHBOARD = f"{BASE}/titolare3/index.php"
-TOKEN_URL = f"{BASE}/titolare3/titolare_exe.php"
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-TOKEN_RE = re.compile(r"^\s*(?P<img>https?://\S+?)\|(?P<code>\d{4,12})\s*$")
+DASHBOARD = "https://login.360welfare.it/titolare3/index.php"
+TOKEN_RE = re.compile(r"(?P<img>https?://[^|\s]+)\|(?P<code>\d{4,12})")
 
 
 class SessionExpired(Exception):
     pass
 
 
+class TokenError(Exception):
+    """Logged in, but the token call returned something unexpected."""
+
+
 @dataclass
 class Token:
     code: str
     image_url: str
+    png: bytes | None = None
 
 
 class WelfareClient:
-    def __init__(self, state_dir: str | Path):
+    def __init__(self, state_dir: str | Path, headless: bool = True):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.state_dir, 0o700)
-        self.cookie_file = self.state_dir / "cookies.json"
-        self.s = requests.Session()
-        self.s.headers["User-Agent"] = UA
-        self._load()
+        self.state_file = self.state_dir / "browser_state.json"
+        self.headless = headless
+        self._lock = asyncio.Lock()
 
-    # -- cookie persistence -------------------------------------------------
-    def _load(self) -> None:
-        if self.cookie_file.exists():
-            self.set_cookies(json.loads(self.cookie_file.read_text()))
+    def has_state(self) -> bool:
+        return self.state_file.exists()
 
-    def set_cookies(self, cookies: list[dict]) -> None:
-        """cookies: list of {name, value, domain, path} (Playwright format works)."""
-        self.s.cookies.clear()
-        for c in cookies:
-            if "360welfare.it" in c.get("domain", ""):
-                self.s.cookies.set(c["name"], c["value"],
-                                   domain=c["domain"], path=c.get("path", "/"))
-        self._save()
+    def save_state(self, state: dict) -> None:
+        self.state_file.write_text(json.dumps(state))
+        os.chmod(self.state_file, 0o600)
 
-    def _save(self) -> None:
-        data = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-                for c in self.s.cookies]
-        self.cookie_file.write_text(json.dumps(data))
-        os.chmod(self.cookie_file, 0o600)
+    def clear(self) -> None:
+        self.state_file.unlink(missing_ok=True)
 
-    # -- calls --------------------------------------------------------------
-    def is_logged_in(self) -> bool:
+    async def _run(self, want_token: bool) -> Token | None:
+        if not self.has_state():
+            raise SessionExpired("no saved login")
+        async with self._lock, async_playwright() as p:
+            browser = await p.chromium.launch(headless=self.headless)
+            try:
+                ctx = await browser.new_context(storage_state=str(self.state_file),
+                                                locale="it-IT")
+                page = await ctx.new_page()
+                await page.goto(DASHBOARD, wait_until="domcontentloaded")
+                if "/titolare3/" not in page.url or not await page.locator("#generaToken").count():
+                    raise SessionExpired(f"dashboard redirected to {page.url.split('?')[0]}")
+                tok = None
+                if want_token:
+                    reply = await page.evaluate("""async () => {
+                        const r = await fetch('titolare_exe.php?azione=GENERA_TOKEN',
+                            {credentials: 'include',
+                             headers: {'X-Requested-With': 'XMLHttpRequest'}});
+                        return r.status + ' ' + await r.text();
+                    }""")
+                    m = TOKEN_RE.search(reply)
+                    if not m:
+                        raise TokenError(f"unexpected reply: {reply[:200]!r}")
+                    tok = Token(code=m["code"], image_url=m["img"])
+                    try:
+                        r = await ctx.request.get(tok.image_url)
+                        if r.ok and r.headers.get("content-type", "").startswith("image"):
+                            tok.png = await r.body()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.save_state(await ctx.storage_state())
+                return tok
+            finally:
+                await browser.close()
+
+    async def is_logged_in(self) -> bool:
         """Also serves as the keep-alive ping."""
-        if not self.s.cookies:
-            return False
-        r = self.s.get(DASHBOARD, timeout=20, allow_redirects=True)
-        self._save()
-        # GUESS: when logged out the site redirects to index.php?E=... (login form)
-        # instead of serving the "Dashboard utilizzatore" page.
-        return "/titolare3/" in r.url and "generaToken" in r.text
-
-    def generate_token(self) -> Token:
-        r = self.s.get(TOKEN_URL, params={"azione": "GENERA_TOKEN"},
-                       headers={"Referer": DASHBOARD,
-                                "X-Requested-With": "XMLHttpRequest"},
-                       timeout=20, allow_redirects=False)
-        self._save()
-        m = TOKEN_RE.match(r.text) if r.status_code == 200 else None
-        if not m:
-            raise SessionExpired(f"unexpected reply ({r.status_code}): {r.text[:120]!r}")
-        return Token(code=m["code"], image_url=m["img"])
-
-    def barcode_png(self, token: Token) -> bytes | None:
         try:
-            r = self.s.get(token.image_url, timeout=20)
-            if r.ok and r.headers.get("content-type", "").startswith("image"):
-                return r.content
-        except requests.RequestException:
-            pass
-        return None
+            await self._run(want_token=False)
+            return True
+        except SessionExpired:
+            return False
+
+    async def generate_token(self) -> Token:
+        return await self._run(want_token=True)

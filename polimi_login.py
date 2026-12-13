@@ -61,8 +61,8 @@ async def _describe(page: Page) -> str:
 
 async def login(username: str, password: str,
                 get_otp: Callable[[], Awaitable[str]],
-                state_dir: Path, headless: bool = True) -> list[dict]:
-    """Returns the browser cookies after a successful login."""
+                state_dir: Path, headless: bool = True) -> dict:
+    """Returns the browser storage state (cookies + localStorage) after login."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=headless)
         ctx = await browser.new_context(locale="it-IT")
@@ -108,7 +108,7 @@ async def login(username: str, password: str,
 
                 step = "returning to 360welfare"
                 await page.wait_for_url(DONE_RE, timeout=30_000)
-            return await ctx.cookies()
+            return await ctx.storage_state()
         except Exception as e:  # noqa: BLE001
             shot = state_dir / "login_fail.png"
             try:
